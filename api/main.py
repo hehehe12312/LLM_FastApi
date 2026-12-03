@@ -5,10 +5,11 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from agent.loader import _ReadyAgent, build_agent, start_document_sync
+from api.speech import SpeechError, synthesize
 from agent.tools.agent_tools import sync_documents
 from utils.config_handler import chroma_conf
 from utils.path_tools import get_abs_path
@@ -48,6 +49,10 @@ class SearchRequest(BaseModel):
     k: int = Field(default=8, ge=1, le=20)
 
 
+class SpeechRequest(BaseModel):
+    text: str
+
+
 def require_agent():
     if _error is not None:
         raise HTTPException(status_code=503, detail=str(_error))
@@ -76,6 +81,15 @@ def chat(body: ChatRequest):
         event_stream(agent, body.messages, body.user_id),
         media_type="text/event-stream",
     )
+
+
+@app.post("/speech")
+async def speech(body: SpeechRequest):
+    try:
+        audio = await synthesize(body.text)
+    except SpeechError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return Response(content=audio, media_type="audio/mpeg")
 
 
 @app.post("/knowledge/search")
