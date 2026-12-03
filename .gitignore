@@ -1,0 +1,28 @@
+# 密钥
+.env
+env
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# 运行时数据
+logs/
+chroma_db/
+chroma_memory/
+md5.text
+data/memory/conversations/
+data/memory/profiles/
+
+# 误执行 npm i 产生的文件
+node_modules/
+package-lock.json
+
+# 系统与编辑器
+.DS_Store
+.idea/
+.vscode/
