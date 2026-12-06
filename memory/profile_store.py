@@ -7,7 +7,7 @@ from utils.path_tools import get_abs_path
 
 
 class ProfileStore:
-    """按 user_id 存储结构化用户画像（城市、机型、偏好等）。"""
+    """按 user_id 存储结构化用户画像（城市、身高体重、偏好等）。"""
 
     def __init__(self, base_dir: str | None = None):
         self.base_dir = get_abs_path(base_dir or memory_conf["profile_dir"])

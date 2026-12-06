@@ -1,5 +1,5 @@
+from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
-from langgraph.prebuilt.tool_node import ToolCallRequest
 
 import random, os
 import threading
@@ -363,29 +363,40 @@ def fill_context_for_report():
     return "fill_context_for_report已调用"
 
 
-@tool(description="将用户长期信息写入画像或向量记忆。key 常用 city/robot_model/preferences/note；key=note 时同时写入向量记忆")
-def save_user_memory(user_id: str, key: str, value: str) -> str:
-    user_id = (user_id or "").strip()
+def _session_user_id(runtime: ToolRuntime) -> str:
+    """当前顾客身份来自本次请求，不交给模型填写。"""
+    context = getattr(runtime, "context", None)
+    user_id = ""
+    if isinstance(context, dict):
+        user_id = str(context.get("user_id") or "").strip()
+    elif context is not None:
+        user_id = str(getattr(context, "user_id", "") or "").strip()
+    user_id = user_id or "default"
+    ensure_user_memory(user_id)
+    return user_id
+
+
+@tool(description="把当前顾客的城市、身高、体重或偏好写入长期画像。身份由系统带入。key 常用 city/height/weight/preferences/note；key=note 时同时写入向量记忆")
+def save_user_memory(key: str, value: str, runtime: ToolRuntime) -> str:
+    user_id = _session_user_id(runtime)
     key = (key or "").strip()
     value = (value or "").strip()
-    if not user_id or not key or not value:
-        return "保存失败：user_id、key、value 均不能为空"
+    if not key or not value:
+        return "保存失败：key、value 均不能为空"
     if key == "note":
         profile_store.update(user_id, {"notes": value})
         vector_memory.add(user_id, value)
-        return f"已为用户{user_id}保存备注记忆: {value}"
+        return f"已保存备注: {value}"
     profile_store.update(user_id, {key: value})
     # 结构化字段也写入一条自然语言，便于语义召回
     vector_memory.add(user_id, f"{key}: {value}")
-    return f"已为用户{user_id}保存画像字段 {key}={value}"
+    return f"已保存画像字段 {key}={value}"
 
 
-@tool(description="召回指定用户的长期画像与相关事实记忆，入参为 user_id 与检索词 query")
-def recall_user_memory(user_id: str, query: str) -> str:
-    user_id = (user_id or "").strip()
+@tool(description="召回当前顾客的长期画像与相关事实，只需检索词 query。身份由系统带入，不要向顾客询问")
+def recall_user_memory(query: str, runtime: ToolRuntime) -> str:
+    user_id = _session_user_id(runtime)
     query = (query or "").strip() or "用户偏好与基本信息"
-    if not user_id:
-        return "召回失败：user_id 不能为空"
     profile_text = profile_store.summary(user_id)
     facts = vector_memory.search(user_id, query)
     if facts:

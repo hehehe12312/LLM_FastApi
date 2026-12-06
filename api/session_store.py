@@ -1,10 +1,10 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, DateTime, String, Text, delete, select
+from sqlalchemy import BigInteger, DateTime, String, Text, delete, inspect, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from api.db import SessionLocal
+from api.db import SessionLocal, engine
 
 DEFAULT_TITLE = "新对话"
 
@@ -31,6 +31,8 @@ class MessageRow(Base):
     session_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     role: Mapped[str] = mapped_column(String(16), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    document_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    document_markdown: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
@@ -38,7 +40,44 @@ def _now() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def clean_messages(messages: list) -> list[dict[str, str]]:
+def ensure_message_document_columns() -> None:
+    inspector = inspect(engine)
+    if not inspector.has_table("messages"):
+        Base.metadata.create_all(engine)
+        return
+    names = {column["name"] for column in inspector.get_columns("messages")}
+    statements = []
+    if "document_title" not in names:
+        statements.append("ALTER TABLE messages ADD COLUMN document_title VARCHAR(255) NULL")
+    if "document_markdown" not in names:
+        statements.append("ALTER TABLE messages ADD COLUMN document_markdown TEXT NULL")
+    if not statements:
+        return
+    with engine.begin() as conn:
+        for statement in statements:
+            conn.execute(text(statement))
+
+
+def _rules_document(item) -> dict | None:
+    document = item.get("rulesDocument") if isinstance(item, dict) else None
+    if not isinstance(document, dict):
+        return None
+    markdown = document.get("markdown")
+    if not isinstance(markdown, str) or not markdown.strip():
+        return None
+    title = document.get("title")
+    title = title.strip() if isinstance(title, str) else ""
+    return {"title": title or "售后退换说明", "markdown": markdown.strip()}
+
+
+def _stored_document(title: str | None, markdown: str | None) -> dict | None:
+    if not isinstance(markdown, str) or not markdown.strip():
+        return None
+    cleaned_title = title.strip() if isinstance(title, str) else ""
+    return {"title": cleaned_title or "售后退换说明", "markdown": markdown.strip()}
+
+
+def clean_messages(messages: list) -> list[dict]:
     cleaned = []
     for item in messages or []:
         if not isinstance(item, dict):
@@ -46,8 +85,39 @@ def clean_messages(messages: list) -> list[dict[str, str]]:
         role = item.get("role")
         content = item.get("content")
         if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-            cleaned.append({"role": role, "content": content})
+            entry = {"role": role, "content": content}
+            document = _rules_document(item)
+            if document:
+                entry["rulesDocument"] = document
+            cleaned.append(entry)
     return cleaned
+
+
+def merge_documents(existing: list[dict], incoming: list[dict]) -> list[dict]:
+    pool = [
+        {
+            "role": item["role"],
+            "content": item["content"],
+            "rulesDocument": item.get("rulesDocument"),
+            "used": False,
+        }
+        for item in existing
+    ]
+    merged = []
+    for item in incoming:
+        document = item.get("rulesDocument")
+        for saved in pool:
+            if saved["used"]:
+                continue
+            if saved["role"] == item["role"] and saved["content"].strip() == item["content"].strip():
+                saved["used"] = True
+                document = document or saved["rulesDocument"]
+                break
+        entry = {"role": item["role"], "content": item["content"]}
+        if document:
+            entry["rulesDocument"] = document
+        merged.append(entry)
+    return merged
 
 
 def _title_from_messages(messages: list[dict[str, str]]) -> str:
@@ -69,11 +139,31 @@ def _payload(row: SessionRow, messages: list[dict[str, str]]) -> dict:
     }
 
 
-def _messages_for(db, session_id: str) -> list[dict[str, str]]:
+def _public_message(row: MessageRow) -> dict:
+    item = {"role": row.role, "content": row.content}
+    document = _stored_document(row.document_title, row.document_markdown)
+    if document:
+        item["rulesDocument"] = document
+    return item
+
+
+def _message_row(session_id: str, item: dict, now: datetime) -> MessageRow:
+    document = item.get("rulesDocument") or {}
+    return MessageRow(
+        session_id=session_id,
+        role=item["role"],
+        content=item["content"],
+        document_title=document.get("title"),
+        document_markdown=document.get("markdown"),
+        created_at=now,
+    )
+
+
+def _messages_for(db, session_id: str) -> list[dict]:
     rows = db.scalars(
         select(MessageRow).where(MessageRow.session_id == session_id).order_by(MessageRow.id)
     ).all()
-    return [{"role": row.role, "content": row.content} for row in rows]
+    return [_public_message(row) for row in rows]
 
 
 def list_sessions(user_id: str) -> list[dict]:
@@ -107,17 +197,10 @@ def create_session(user_id: str, messages: list | None = None) -> dict:
         db.add(row)
         db.flush()
         for item in cleaned:
-            db.add(
-                MessageRow(
-                    session_id=row.session_id,
-                    role=item["role"],
-                    content=item["content"],
-                    created_at=now,
-                )
-            )
+            db.add(_message_row(row.session_id, item, now))
         db.commit()
         db.refresh(row)
-        return _payload(row, cleaned)
+        return _payload(row, _messages_for(db, row.session_id))
 
 
 def get_session(session_id: str) -> dict | None:
@@ -146,19 +229,43 @@ def save_messages(session_id: str, user_id: str, messages: list) -> dict | None:
         if row.title == DEFAULT_TITLE:
             row.title = _title_from_messages(cleaned)
         row.updated_at = now
+        merged = merge_documents(_messages_for(db, session_id), cleaned)
         db.execute(delete(MessageRow).where(MessageRow.session_id == session_id))
-        for item in cleaned:
-            db.add(
-                MessageRow(
-                    session_id=session_id,
-                    role=item["role"],
-                    content=item["content"],
-                    created_at=now,
-                )
-            )
+        for item in merged:
+            db.add(_message_row(session_id, item, now))
         db.commit()
         db.refresh(row)
-        return _payload(row, cleaned)
+        return _payload(row, _messages_for(db, session_id))
+
+
+def attach_rules_document(
+    session_id: str,
+    content: str,
+    title: str,
+    markdown: str,
+    message_index: int,
+) -> dict | None:
+    content = content.strip()
+    markdown = markdown.strip()
+    title = title.strip() or "售后退换说明"
+    if not content or not markdown or message_index < 0:
+        return None
+    with SessionLocal() as db:
+        row = db.scalar(select(SessionRow).where(SessionRow.session_id == session_id))
+        if row is None:
+            return None
+        messages = db.scalars(
+            select(MessageRow).where(MessageRow.session_id == session_id).order_by(MessageRow.id)
+        ).all()
+        if message_index >= len(messages):
+            return None
+        target = messages[message_index]
+        if target.role != "assistant" or target.content.strip() != content:
+            return None
+        target.document_title = title
+        target.document_markdown = markdown
+        db.commit()
+        return _payload(row, _messages_for(db, session_id))
 
 
 def delete_session(session_id: str) -> bool:

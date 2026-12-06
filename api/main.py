@@ -9,7 +9,15 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from agent.loader import _ReadyAgent, build_agent, start_document_sync
-from api.session_store import create_session, delete_session, get_session, list_sessions, save_messages
+from api.session_store import (
+    attach_rules_document,
+    create_session,
+    delete_session,
+    ensure_message_document_columns,
+    get_session,
+    list_sessions,
+    save_messages,
+)
 from api.speech import SpeechError, iter_audio, prepare
 from agent.tools.agent_tools import sync_documents
 from utils.config_handler import chroma_conf
@@ -24,6 +32,10 @@ _sync_lock = threading.Lock()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _agent, _error
+    try:
+        ensure_message_document_columns()
+    except Exception as exc:
+        logger.warning(f"[session] 文档字段初始化失败: {exc}")
     try:
         _agent = _ReadyAgent(build_agent())
         start_document_sync()
@@ -63,6 +75,13 @@ class SpeechRequest(BaseModel):
 
 class AfterSalesRulesRequest(BaseModel):
     question: str
+
+
+class RulesDocumentAttach(BaseModel):
+    content: str
+    title: str = ""
+    markdown: str
+    message_index: int = Field(ge=0)
 
 
 RULES_QUERY = "售后退换 七天无理由 十五天质量问题 运费 质保"
@@ -138,6 +157,21 @@ def read_session(session_id: str):
         raise HTTPException(status_code=503, detail="数据库暂时不可用") from exc
     if data is None:
         raise HTTPException(status_code=404, detail="会话不存在")
+    return data
+
+
+@app.post("/sessions/{session_id}/rules-document")
+def save_rules_document(session_id: str, body: RulesDocumentAttach):
+    content = body.content.strip()
+    markdown = body.markdown.strip()
+    if not content or not markdown:
+        raise HTTPException(status_code=400, detail="说明内容不能为空")
+    try:
+        data = attach_rules_document(session_id, content, body.title, markdown, body.message_index)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="数据库暂时不可用") from exc
+    if data is None:
+        raise HTTPException(status_code=404, detail="没有找到要挂上说明的回复")
     return data
 
 
