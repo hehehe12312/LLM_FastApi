@@ -4,7 +4,7 @@ import os
 REQUIRED_SECRET_KEYS = (
     "DEEPSEEK_API_KEY",
     "DEEPSEEK_BASE_URL",
-    "VOYAGE_API_KEY",
+    "SILICONFLOW_API_KEY",
 )
 
 

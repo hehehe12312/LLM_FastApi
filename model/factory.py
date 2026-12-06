@@ -7,9 +7,7 @@ import voyageai
 from dotenv import load_dotenv
 from langchain_core.embeddings import Embeddings
 from langchain_core.language_models import BaseChatModel
-from langchain_openai import ChatOpenAI
-# 硅基流动嵌入（暂不使用，改用 Voyage）
-# from langchain_openai import OpenAIEmbeddings
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
 from utils.config_handler import rag_conf
 from utils.logger_handler import logger
@@ -97,35 +95,30 @@ class ChatModelFactory(BaseModelFactory):
 
 
 class EmbeddingsFactory(BaseModelFactory):
-    """文档嵌入：当前使用 Voyage AI；硅基流动实现保留在注释中。"""
+    """文档嵌入：当前使用硅基流动 BAAI/bge-m3；Voyage 实现保留在注释中。"""
 
     def generator(self) -> Optional[Embeddings | BaseChatModel]:
         _prepare_env()
 
-        # --- 当前：Voyage AI ---
-        api_key = os.getenv("VOYAGE_API_KEY")
+        api_key = os.getenv("SILICONFLOW_API_KEY")
+        base_url = os.getenv("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1")
         if not api_key:
-            raise ValueError(
-                "缺少 VOYAGE_API_KEY。"
-                "请到 Streamlit Cloud → Manage app → Settings → Secrets 配置。"
-            )
-        return VoyageEmbeddings(
+            raise ValueError("缺少 SILICONFLOW_API_KEY。请在项目 .env 中配置。")
+        return OpenAIEmbeddings(
             model=rag_conf["embedding_model_name"],
             api_key=api_key,
+            base_url=base_url,
+            tiktoken_enabled=False,
+            check_embedding_ctx_length=False,
         )
 
-        # --- 硅基流动（暂不启用）---
-        # api_key = os.getenv("SILICONFLOW_API_KEY")
-        # base_url = os.getenv("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1")
+        # --- Voyage（暂不启用）---
+        # api_key = os.getenv("VOYAGE_API_KEY")
         # if not api_key:
-        #     raise ValueError(
-        #         "缺少 SILICONFLOW_API_KEY。"
-        #         "请到 Streamlit Cloud → Manage app → Settings → Secrets 配置。"
-        #     )
-        # return OpenAIEmbeddings(
-        #     model=rag_conf["embedding_model_name"],  # 例如 BAAI/bge-m3
+        #     raise ValueError("缺少 VOYAGE_API_KEY。请在项目 .env 中配置。")
+        # return VoyageEmbeddings(
+        #     model=rag_conf["embedding_model_name"],
         #     api_key=api_key,
-        #     base_url=base_url,
         # )
 
 
