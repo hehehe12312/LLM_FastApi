@@ -22,6 +22,9 @@ def monitor_tool(
     try:
         result = handler(request)
         logger.info(f"[tool monitor]工具{request.tool_call['name']}调用成功")
+        context = getattr(request.runtime, "context", None)
+        if isinstance(context, dict):
+            context.setdefault("executed_tools", []).append(request.tool_call["name"])
 
         if request.tool_call['name'] == 'fill_context_for_report':
             logger.info(f"[tool monitor]fill_context_for_report工具被调用，注入上下文 report=True")

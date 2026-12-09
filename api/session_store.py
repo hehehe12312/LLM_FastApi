@@ -1,3 +1,4 @@
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -33,6 +34,8 @@ class MessageRow(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     document_title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     document_markdown: Mapped[str | None] = mapped_column(Text, nullable=True)
+    image_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    image_description: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
@@ -51,6 +54,10 @@ def ensure_message_document_columns() -> None:
         statements.append("ALTER TABLE messages ADD COLUMN document_title VARCHAR(255) NULL")
     if "document_markdown" not in names:
         statements.append("ALTER TABLE messages ADD COLUMN document_markdown TEXT NULL")
+    if "image_url" not in names:
+        statements.append("ALTER TABLE messages ADD COLUMN image_url VARCHAR(255) NULL")
+    if "image_description" not in names:
+        statements.append("ALTER TABLE messages ADD COLUMN image_description TEXT NULL")
     if not statements:
         return
     with engine.begin() as conn:
@@ -77,6 +84,22 @@ def _stored_document(title: str | None, markdown: str | None) -> dict | None:
     return {"title": cleaned_title or "售后退换说明", "markdown": markdown.strip()}
 
 
+_IMAGE_URL = re.compile(r"^/images/[a-f0-9]{32}\.(?:jpg|jpeg|png|webp)$")
+
+
+def _image_fields(item: dict) -> dict:
+    url = item.get("imageUrl")
+    description = item.get("imageDescription")
+    url = url.strip() if isinstance(url, str) else ""
+    description = description.strip() if isinstance(description, str) else ""
+    fields = {}
+    if _IMAGE_URL.fullmatch(url):
+        fields["imageUrl"] = url
+    if description:
+        fields["imageDescription"] = description
+    return fields
+
+
 def clean_messages(messages: list) -> list[dict]:
     cleaned = []
     for item in messages or []:
@@ -84,8 +107,10 @@ def clean_messages(messages: list) -> list[dict]:
             continue
         role = item.get("role")
         content = item.get("content")
-        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
-            entry = {"role": role, "content": content}
+        content = content if isinstance(content, str) else ""
+        image = _image_fields(item)
+        if role in ("user", "assistant") and (content.strip() or image.get("imageUrl")):
+            entry = {"role": role, "content": content, **image}
             document = _rules_document(item)
             if document:
                 entry["rulesDocument"] = document
@@ -99,6 +124,8 @@ def merge_documents(existing: list[dict], incoming: list[dict]) -> list[dict]:
             "role": item["role"],
             "content": item["content"],
             "rulesDocument": item.get("rulesDocument"),
+            "imageUrl": item.get("imageUrl"),
+            "imageDescription": item.get("imageDescription"),
             "used": False,
         }
         for item in existing
@@ -106,16 +133,24 @@ def merge_documents(existing: list[dict], incoming: list[dict]) -> list[dict]:
     merged = []
     for item in incoming:
         document = item.get("rulesDocument")
+        image_url = item.get("imageUrl")
+        image_description = item.get("imageDescription")
         for saved in pool:
             if saved["used"]:
                 continue
             if saved["role"] == item["role"] and saved["content"].strip() == item["content"].strip():
                 saved["used"] = True
                 document = document or saved["rulesDocument"]
+                image_url = image_url or saved["imageUrl"]
+                image_description = image_description or saved["imageDescription"]
                 break
         entry = {"role": item["role"], "content": item["content"]}
         if document:
             entry["rulesDocument"] = document
+        if image_url:
+            entry["imageUrl"] = image_url
+        if image_description:
+            entry["imageDescription"] = image_description
         merged.append(entry)
     return merged
 
@@ -126,6 +161,8 @@ def _title_from_messages(messages: list[dict[str, str]]) -> str:
             text = item["content"].strip().replace("\n", " ")
             if text:
                 return text[:20] + ("…" if len(text) > 20 else "")
+            if item.get("imageUrl"):
+                return "图片"
     return DEFAULT_TITLE
 
 
@@ -144,6 +181,10 @@ def _public_message(row: MessageRow) -> dict:
     document = _stored_document(row.document_title, row.document_markdown)
     if document:
         item["rulesDocument"] = document
+    if row.image_url:
+        item["imageUrl"] = row.image_url
+    if row.image_description:
+        item["imageDescription"] = row.image_description
     return item
 
 
@@ -155,6 +196,8 @@ def _message_row(session_id: str, item: dict, now: datetime) -> MessageRow:
         content=item["content"],
         document_title=document.get("title"),
         document_markdown=document.get("markdown"),
+        image_url=item.get("imageUrl"),
+        image_description=item.get("imageDescription"),
         created_at=now,
     )
 

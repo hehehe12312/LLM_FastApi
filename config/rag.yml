@@ -1,3 +1,4 @@
 chat_model_name: deepseek-chat
+vision_model_name: Qwen/Qwen3-VL-8B-Instruct
 embedding_model_name: BAAI/bge-m3
 # embedding_model_name: voyage-3  # Voyage 时使用

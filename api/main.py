@@ -1,11 +1,21 @@
+import asyncio
+import base64
+import io
 import json
+import os
+import re
+import subprocess
+import tempfile
 import threading
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+import requests
+from PIL import Image, ImageOps
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from agent.loader import _ReadyAgent, build_agent, start_document_sync
@@ -20,7 +30,7 @@ from api.session_store import (
 )
 from api.speech import SpeechError, iter_audio, prepare
 from agent.tools.agent_tools import sync_documents
-from utils.config_handler import chroma_conf
+from utils.config_handler import chroma_conf, rag_conf
 from utils.logger_handler import logger
 from utils.path_tools import get_abs_path
 
@@ -86,6 +96,24 @@ class RulesDocumentAttach(BaseModel):
 
 RULES_QUERY = "售后退换 七天无理由 十五天质量问题 运费 质保"
 RULES_CONTEXT_LIMIT = 6000
+IMAGE_DIR = Path(get_abs_path("data/uploads/images"))
+IMAGE_MAX_EDGE = 1280
+IMAGE_JPEG_QUALITY = 85
+IMAGE_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+}
+IMAGE_FROM_TYPE = {mime: suffix for suffix, mime in IMAGE_TYPES.items() if suffix != ".jpeg"}
+IMAGE_NAME = re.compile(r"^[a-f0-9]{32}\.(?:jpg|jpeg|png|webp)$")
+
+
+class SessionMessages(BaseModel):
+    user_id: str = "default"
+    messages: list[dict] = Field(default_factory=list)
 
 
 def require_agent():
@@ -173,6 +201,146 @@ def save_rules_document(session_id: str, body: RulesDocumentAttach):
     if data is None:
         raise HTTPException(status_code=404, detail="没有找到要挂上说明的回复")
     return data
+
+
+@app.post("/sessions/{session_id}/messages")
+def write_messages(session_id: str, body: SessionMessages):
+    try:
+        data = save_messages(session_id, body.user_id, body.messages)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="数据库暂时不可用") from exc
+    if data is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return data
+
+
+def _vision_prompt(text: str) -> str:
+    spoken = text.strip()
+    if spoken:
+        return (
+            f"用户说：{spoken}\n"
+            "请根据这张图片，描述与这句话相关的衣服、吊牌文字和破损。"
+            "不要给购买建议，不要编造图片里没有的信息。"
+        )
+    return "请只描述这张图片里的衣服、吊牌文字和破损。不要假设用户问了什么，不要给购买建议，不要编造图片里没有的信息。"
+
+
+def _describe_image(data: bytes, mime: str, text: str) -> str:
+    api_key = os.getenv("SILICONFLOW_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=503, detail="未配置视觉模型")
+    base = os.getenv("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").rstrip("/")
+    encoded = base64.b64encode(data).decode()
+    try:
+        response = requests.post(
+            f"{base}/chat/completions",
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={
+                "model": rag_conf["vision_model_name"],
+                "temperature": 0.2,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": _vision_prompt(text)},
+                            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}},
+                        ],
+                    }
+                ],
+            },
+            timeout=60,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        content = payload["choices"][0]["message"]["content"]
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning(f"[image] 图片识别失败: {exc}")
+        raise HTTPException(status_code=502, detail="图片暂时识别不了") from exc
+    if isinstance(content, list):
+        content = "".join(str(part.get("text", part) if isinstance(part, dict) else part) for part in content)
+    description = str(content).strip()
+    if not description:
+        raise HTTPException(status_code=502, detail="图片暂时识别不了")
+    return description
+
+
+def _image_suffix(filename: str, content_type: str) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    if suffix == ".jpeg":
+        suffix = ".jpg"
+    if suffix in IMAGE_TYPES and suffix != ".jpeg":
+        return suffix
+    mime = (content_type or "").split(";")[0].strip().lower()
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    return IMAGE_FROM_TYPE.get(mime, "")
+
+
+def _jpeg_bytes(raw: bytes, suffix: str) -> tuple[bytes, str]:
+    if suffix not in {".heic", ".heif"}:
+        mime = "image/jpeg" if suffix == ".jpg" else IMAGE_TYPES[suffix]
+        return raw, mime
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder) / f"source{suffix}"
+        target = Path(folder) / "image.jpg"
+        source.write_bytes(raw)
+        try:
+            subprocess.run(
+                ["sips", "-s", "format", "jpeg", str(source), "--out", str(target)],
+                check=True,
+                capture_output=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as exc:
+            logger.warning(f"[image] HEIC 转 jpg 失败: {exc}")
+            raise HTTPException(status_code=400, detail="这张 HEIC 图片暂时转不了，请换成 jpg 或 png") from exc
+        return target.read_bytes(), "image/jpeg"
+
+
+def _shrink_image(raw: bytes) -> bytes:
+    try:
+        image = ImageOps.exif_transpose(Image.open(io.BytesIO(raw)))
+        image = image.convert("RGB")
+        image.thumbnail((IMAGE_MAX_EDGE, IMAGE_MAX_EDGE))
+        output = io.BytesIO()
+        image.save(output, format="JPEG", quality=IMAGE_JPEG_QUALITY, optimize=True)
+    except Exception as exc:
+        logger.warning(f"[image] 图片压缩失败: {exc}")
+        raise HTTPException(status_code=400, detail="这张图片暂时处理不了，请换成 jpg 或 png") from exc
+    return output.getvalue()
+
+
+@app.post("/images/describe")
+async def describe_image(file: UploadFile = File(...), text: str = Form("")):
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="图片是空的")
+    suffix = _image_suffix(file.filename or "", file.content_type or "")
+    if not suffix:
+        raise HTTPException(status_code=400, detail="只接受 jpg、png、webp、heic")
+    raw, _mime = _jpeg_bytes(raw, suffix)
+    raw = _shrink_image(raw)
+    IMAGE_DIR.mkdir(parents=True, exist_ok=True)
+    name = f"{uuid.uuid4().hex}.jpg"
+    path = IMAGE_DIR / name
+    path.write_bytes(raw)
+    try:
+        description = await asyncio.to_thread(_describe_image, raw, "image/jpeg", text)
+    except HTTPException:
+        path.unlink(missing_ok=True)
+        raise
+    return {"description": description, "image_url": f"/images/{name}"}
+
+
+@app.get("/images/{name}")
+def read_image(name: str):
+    if not IMAGE_NAME.fullmatch(name):
+        raise HTTPException(status_code=404, detail="图片不存在")
+    path = IMAGE_DIR / name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="图片不存在")
+    return FileResponse(path)
 
 
 @app.delete("/sessions/{session_id}")

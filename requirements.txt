@@ -18,3 +18,4 @@ uvicorn
 sqlalchemy>=2.0
 pymysql>=1.1
 edge-tts>=7.4.2
+pillow
